@@ -1,0 +1,646 @@
+==> app/core/deps.py <==
+from typing import Annotated
+ 
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+ 
+from app.core.security import decode_access_token
+from app.database import SessionDep
+from app.models import User
+ 
+oauth2_scheme =  OAuth2PasswordBearer(tokenUrl="auth/login")
+ 
+ 
+ 
+def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: SessionDep) -> User:
+    credentials_error = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+ 
+    user_id = decode_access_token(token)
+    if user_id is None:
+        raise credentials_error
+ 
+    user = db.get(User, user_id)
+    if user is None or not user.is_active:
+        raise credentials_error
+ 
+    return user
+ 
+ 
+ 
+CurrentUser = Annotated[User, Depends(get_current_user)]
+==> app/core/security.py <==
+from datetime import datetime, timedelta, timezone
+
+import jwt
+from pwdlib import PasswordHash
+
+from app.config import settings
+
+password_hash = PasswordHash.recommended()
+
+def hash_password(password: str) -> str:
+    return password_hash.hash(password)
+
+def verify_password(password: str, hashed: str) -> bool:
+    password_hash.verify(password, hashed)
+
+def create_access_token(user_id: int) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user_id),
+        "iat" : now,
+        "exp" : now + timedelta(minutes=settings.access_token_expire_minutes)
+    }
+    
+    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+
+def decode_access_token(token: str) -> int | None:
+    try:
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+        return int(payload["sub"])
+    except (jwt.InvalidTokenError, KeyError, ValueError):
+        return None
+
+==> app/core/__init__.py <==
+
+==> app/models/note_tags.py <==
+from sqlalchemy import Column, ForeignKey, Table
+
+from app.database import Base
+
+note_tags = Table(
+    "note_tags",
+    Base.metadata,
+    Column("note_id", ForeignKey("notes.id", ondelete="CASCADE"), primary_key=True),
+    Column("tag_id", ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True),
+)
+==> app/models/user.py <==
+from datetime import datetime
+
+from sqlalchemy import String, func
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.database import Base
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    hashed_password: Mapped[str] = mapped_column(String(255))
+    is_active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    bio: Mapped[str | None] = mapped_column(String(255))
+
+    notes: Mapped[list["Note"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
+    tags: Mapped[list["Tag"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
+
+    def __repr__(self) -> str:
+        return f"<User id={self.id} email={self.email}>"
+==> app/models/tags.py <==
+from sqlalchemy import ForeignKey, String, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.models.note_tags import note_tags
+from app.database import Base
+
+
+class Tag(Base):
+    __tablename__ = "tags"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_tags_user_name"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(50))
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+
+    user: Mapped["User"] = relationship(back_populates="tags")
+    notes: Mapped[list["Note"]] = relationship(
+        secondary=note_tags, back_populates="tags"
+    )
+
+    def __repr__(self) -> str:
+        return f"<Tag id={self.id} name={self.name!r}>"
+==> app/models/__init__.py <==
+from app.models.note_tags import note_tags
+from app.models.user import User
+from app.models.note import Note
+from app.models.tags import Tag
+ 
+ 
+__all__ = ["User", "Note", "Tag", "note_tags"]
+==> app/models/note.py <==
+from datetime import datetime
+
+from sqlalchemy import ForeignKey, String, Text, func
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.models.note_tags import note_tags
+from app.database import Base
+
+
+class Note(Base):
+    __tablename__ = "notes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(200))
+    content: Mapped[str] = mapped_column(Text, default="")
+    is_pinned: Mapped[bool] = mapped_column(default=False)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+
+    user: Mapped["User"] = relationship(back_populates="notes")
+    tags: Mapped[list["Tag"]] = relationship(
+        secondary=note_tags, back_populates="notes"
+    )
+
+    def __repr__(self) -> str:
+        return f"<Note id={self.id} title={self.title!r}>"
+==> app/routers/notes.py <==
+from fastapi import APIRouter, status
+
+from app.core.deps import CurrentUser
+from app.database import SessionDep
+from app.schemas import NoteCreate, NoteRead, NoteUpdate
+from app.services import note_services
+
+router = APIRouter(prefix = "/notes", tags = ["notes"])
+
+#C
+@router.post("", response_model=NoteRead, status_code=status.HTTP_201_CREATED)
+def create_note(payload: NoteCreate, db: SessionDep, user: CurrentUser):
+    return note_services.create_note(db, user, payload)
+#R
+@router.get("", response_model=list[NoteRead])
+def list_notes(db: SessionDep, user: CurrentUser):
+    return note_services.list_notes(db, user)
+#R
+@router.get("/{note_id}", response_model=NoteRead)
+def get_note(note_id: int, db: SessionDep, user: CurrentUser):
+    return note_services.get_owned_note(db, user, note_id)
+#U
+@router.patch("/{note_id}", response_model=NoteRead)
+def update_note(note_id: int, db: SessionDep, user: CurrentUser, payload: NoteUpdate):
+    return note_services.update_note(db, user, note_id, payload)
+#D
+@router.delete("/{note_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_note(note_id: int, db: SessionDep, user: CurrentUser) -> None:
+    return note_services.delete_note(db, user, note_id)
+
+==> app/routers/auth.py <==
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Form, HTTPException, status
+from fastapi.security import OAuth2PasswordRequestForm
+
+from app.core.security import create_access_token
+from app.database import SessionDep
+from app.schemas import Token, UserCreate, UserRead
+from app.services import user_service
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+@router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
+def register(payload: Annotated[UserCreate, Form()], db: SessionDep):
+    return user_service.register(db, payload)
+
+
+@router.post("/login", response_model=Token)
+def login(form: Annotated[OAuth2PasswordRequestForm, Depends()], db: SessionDep):
+    user = user_service.authenticate(db, form.username, form.password)
+
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect Email or Password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inactive User")
+
+    return Token(access_token=create_access_token(user.id))
+==> app/routers/users.py <==
+from fastapi import APIRouter
+ 
+from app.core.deps import CurrentUser
+from app.schemas import UserRead
+ 
+router = APIRouter(prefix="/users", tags=["users"])
+ 
+ 
+ 
+@router.get("/me", response_model=UserRead)
+def read_me(user: CurrentUser):
+    return user
+==> app/routers/__init__.py <==
+
+==> app/schemas/user.py <==
+from datetime import datetime
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+ 
+class UserCreate(BaseModel):
+    email: EmailStr
+    name : str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=8, max_length=128)
+ 
+class UserRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+ 
+    id: int
+    email: EmailStr
+    name: str
+    is_active: bool
+    created_at: datetime
+ 
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+==> app/schemas/__init__.py <==
+from app.schemas.note import NoteCreate, NoteRead, NoteUpdate
+from app.schemas.user import Token, UserCreate, UserRead
+
+__all__ = [
+    "NoteCreate",
+    "NoteRead",
+    "NoteUpdate",
+    "UserCreate",
+    "UserRead",
+    "Token",
+]
+==> app/schemas/note.py <==
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class NoteBase(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    content: str = ""
+    is_pinned: bool = False
+
+
+# Client JSON ---> FastAPI ---> Pydantic model (can convert via .model_dump() to dict)
+class NoteCreate(NoteBase):
+    pass
+
+
+# Client JSON ---> FastAPI ---> Pydantic model (can convert via .model_dump(exclude_unset=True))
+class NoteUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    content: str | None = None
+    is_pinned: bool | None = None
+
+
+# DB ---> SQLAlchemy object ---> Pydantic model via NoteRead.model_validate(obj)
+class NoteRead(NoteBase):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    user_id: int
+    created_at: datetime
+    updated_at: datetime
+==> app/services/user_service.py <==
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+ 
+from app.core.security import hash_password, verify_password
+from app.models import User
+from app.schemas import UserCreate
+ 
+ 
+# HELLO@SUMANSHEKHAR.cOm
+# hello@SUMANSHEKHAR.cOm
+def get_by_email(db: Session, email: str) -> User |None:
+    return db.scalar(select(User).where(User.email == email.lower()))
+ 
+ 
+ 
+def register(db: Session, payload: UserCreate) ->User:
+    if get_by_email(db, payload.email) is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="email already exists")
+ 
+    user = User(
+        email=payload.email.lower(),
+        name=payload.name,
+        hashed_password=hash_password(payload.password)
+    )
+ 
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+ 
+ 
+def authenticate(db: Session, email: str, password: str) -> User | None:
+    user = get_by_email(db, email)
+    if user is None or not verify_password(password, user.hashed_password):
+        return None
+    return user
+==> app/services/note_services.py <==
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+ 
+ 
+from app.models import Note, User
+from app.schemas import NoteCreate, NoteUpdate
+ 
+ 
+def get_owned_note(db: Session, user: User, note_id: int) -> Note:
+    note = db.get(Note, note_id)
+    if note is None or note.user_id != user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+    return note
+ 
+ 
+def list_notes(db: Session, user: User) -> list[Note]:
+    stmt = select(Note).where(Note.user_id == user.id).order_by(Note.is_pinned.desc(), Note.updated_at.desc())
+    return list[Note](db.scalars(stmt))
+ 
+ 
+def create_note(db: Session, user: User, payload: NoteCreate) -> Note:
+    note = Note(**payload.model_dump(), user_id= user.id)
+    db.add(note)
+    db.commit()
+    db.refresh(note)
+    return note
+ 
+ # U
+def update_note(db: Session, user: User, note_id: int, payload: NoteUpdate) -> Note:
+    note = get_owned_note(db, user, note_id)
+    changes = payload.model_dump(exclude_unset=True, exclude_none=True)
+    for field, value in changes.items():
+        setattr(note, field, value)
+   
+    db.commit()
+    db.refresh(note)
+    return note
+   
+ 
+# D
+def delete_note(db: Session, user: User, note_id: int) -> None:
+    note = get_owned_note(db, user, note_id)
+    db.delete(note)
+    db.commit()
+==> app/services/__init__.py <==
+from app.schemas.note import NoteCreate, NoteRead, NoteUpdate
+from app.schemas.user import UserCreate, UserRead, Token
+ 
+__all__ = ["NoteCreate", "NoteRead", "NoteUpdate", "UserCreate", "UserRead", "Token"]
+ 
+==> alembic/versions/2026_11_26_0623-7554556c8ad9_create_initial_tables.py <==
+"""create initial tables
+
+Revision ID: 7554556c8ad9
+Revises: 
+Create Date: 2026-11-26 06:23:22.995025
+
+"""
+from typing import Sequence, Union
+
+from alembic import op
+import sqlalchemy as sa
+
+
+# revision identifiers, used by Alembic.
+revision: str = '7554556c8ad9'
+down_revision: Union[str, Sequence[str], None] = None
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    pass
+    # ### end Alembic commands ###
+
+
+def downgrade() -> None:
+    """Downgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    pass
+    # ### end Alembic commands ###
+
+==> alembic/versions/2026_11_26_0630-e2bc43ff0450_new_tables.py <==
+"""new tables
+
+Revision ID: e2bc43ff0450
+Revises: 0c5f20342580
+Create Date: 2026-11-26 06:30:31.311826
+
+"""
+from typing import Sequence, Union
+
+from alembic import op
+import sqlalchemy as sa
+
+
+# revision identifiers, used by Alembic.
+revision: str = 'e2bc43ff0450'
+down_revision: Union[str, Sequence[str], None] = '0c5f20342580'
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    pass
+    # ### end Alembic commands ###
+
+
+def downgrade() -> None:
+    """Downgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    pass
+    # ### end Alembic commands ###
+
+==> alembic/versions/2026_11_26_0623-4b670bb30245_describe_change.py <==
+"""describe change
+
+Revision ID: 4b670bb30245
+Revises: 7554556c8ad9
+Create Date: 2026-11-26 06:23:55.258994
+
+"""
+from typing import Sequence, Union
+
+from alembic import op
+import sqlalchemy as sa
+
+
+# revision identifiers, used by Alembic.
+revision: str = '4b670bb30245'
+down_revision: Union[str, Sequence[str], None] = '7554556c8ad9'
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    pass
+    # ### end Alembic commands ###
+
+
+def downgrade() -> None:
+    """Downgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    pass
+    # ### end Alembic commands ###
+
+==> alembic/versions/2026_11_26_0630-0c5f20342580_describe_change.py <==
+"""describe change
+
+Revision ID: 0c5f20342580
+Revises: 4b670bb30245
+Create Date: 2026-11-26 06:30:09.401819
+
+"""
+from typing import Sequence, Union
+
+from alembic import op
+import sqlalchemy as sa
+
+
+# revision identifiers, used by Alembic.
+revision: str = '0c5f20342580'
+down_revision: Union[str, Sequence[str], None] = '4b670bb30245'
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    op.create_table('users',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('email', sa.String(length=255), nullable=False),
+    sa.Column('name', sa.String(length=100), nullable=False),
+    sa.Column('hashed_password', sa.String(length=255), nullable=False),
+    sa.Column('is_active', sa.Boolean(), nullable=False),
+    sa.Column('created_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
+    sa.Column('bio', sa.String(length=255), nullable=True),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_users_email'), 'users', ['email'], unique=True)
+    op.create_table('notes',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('title', sa.String(length=200), nullable=False),
+    sa.Column('content', sa.Text(), nullable=False),
+    sa.Column('is_pinned', sa.Boolean(), nullable=False),
+    sa.Column('user_id', sa.Integer(), nullable=False),
+    sa.Column('created_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
+    sa.Column('updated_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
+    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_notes_user_id'), 'notes', ['user_id'], unique=False)
+    op.create_table('tags',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('name', sa.String(length=50), nullable=False),
+    sa.Column('user_id', sa.Integer(), nullable=False),
+    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('user_id', 'name', name='uq_tags_user_name')
+    )
+    op.create_index(op.f('ix_tags_user_id'), 'tags', ['user_id'], unique=False)
+    op.create_table('note_tags',
+    sa.Column('note_id', sa.Integer(), nullable=False),
+    sa.Column('tag_id', sa.Integer(), nullable=False),
+    sa.ForeignKeyConstraint(['note_id'], ['notes.id'], ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['tag_id'], ['tags.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('note_id', 'tag_id')
+    )
+    # ### end Alembic commands ###
+
+
+def downgrade() -> None:
+    """Downgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    op.drop_table('note_tags')
+    op.drop_index(op.f('ix_tags_user_id'), table_name='tags')
+    op.drop_table('tags')
+    op.drop_index(op.f('ix_notes_user_id'), table_name='notes')
+    op.drop_table('notes')
+    op.drop_index(op.f('ix_users_email'), table_name='users')
+    op.drop_table('users')
+    # ### end Alembic commands ###
+
+==> alembic/env.py <==
+from logging.config import fileConfig
+
+from alembic import context
+from sqlalchemy import engine_from_config, pool
+
+import app.models  # noqa: F401
+from app.config import settings
+from app.database import Base
+
+alembic_config = context.config
+
+alembic_config.set_main_option(
+    "sqlalchemy.url", settings.database_url.replace("%", "%%")
+)
+
+if alembic_config.config_file_name is not None:
+    fileConfig(alembic_config.config_file_name)
+
+target_metadata = Base.metadata
+
+
+def run_migrations_offline() -> None:
+    context.configure(
+        url=alembic_config.get_main_option("sqlalchemy.url"),
+        target_metadata=target_metadata,
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+        compare_type=True,
+    )
+
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def run_migrations_online() -> None:
+    connectable = engine_from_config(
+        alembic_config.get_section(alembic_config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+    with connectable.connect() as connection:
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            compare_type=True,
+        )
+        with context.begin_transaction():
+            context.run_migrations()
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()
